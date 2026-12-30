@@ -117,8 +117,10 @@ func InitProbes(functionSymbol string, cmdArgs []string, env []string, opts Capt
 	*/
 	config_key_args := 0
 	baseargs := filepath.Base(cmdArgs[0])
-	baseCmd := append([]byte(baseargs), 0)
-	err = config.Update(unsafe.Pointer(&config_key_args), unsafe.Pointer(&baseCmd[0]))
+	// Linux task->comm is capped at TASK_COMM_LEN (16 bytes including NUL).
+	var commBuf [16]byte
+	copy(commBuf[:15], baseargs)
+	err = config.Update(unsafe.Pointer(&config_key_args), unsafe.Pointer(&commBuf[0]))
 	if err != nil {
 		return nil, fmt.Errorf("error updating map (%s) with values %d / %s: %v", bpfConfigMap, config_key_args, baseargs, err)
 	}
@@ -205,10 +207,9 @@ func (ebpf *EbpfSetup) Capture(ctx context.Context, resultCh chan []uint32, erro
 				// this will have only the most recent values.
 				syscalls = nil
 			case _ = <-ebpf.lostCh:
-				// managing errors from libbpf
-				// will be left empty for now.
-				//fmt.Fprintf(os.Stderr, "lost %d data\n", lost)
-				return
+				// Keep draining eventsCh after a perf buffer drop so collection
+				// does not stall or deadlock pb.Stop().
+				continue
 			case line, ok := <-cmdStdoutCh:
 				// managing stdout from executed command
 				if !ok {

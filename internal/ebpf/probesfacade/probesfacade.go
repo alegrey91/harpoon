@@ -31,9 +31,9 @@ func AttachURETProbe(binPath, functionSymbol string, probe *bpf.BPFProg, offset 
 		return fmt.Errorf("error finding function (%s) RET offsets: %v", functionSymbol, err)
 	}
 	for _, offsetRet := range functionRetOffsets {
-		_, err := probe.AttachUprobe(-1, binPath, offset+uint32(offsetRet))
+		_, err := probe.AttachUprobe(-1, binPath, uint32(offsetRet))
 		if err != nil {
-			return fmt.Errorf("error attaching uprobe at function (%s) RET: %d, error: %v", functionSymbol, offset+uint32(offsetRet), err)
+			return fmt.Errorf("error attaching uprobe at function (%s) RET: %d, error: %v", functionSymbol, uint32(offsetRet), err)
 		}
 	}
 	return nil
