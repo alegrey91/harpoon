@@ -5,11 +5,14 @@
 
 #include <bpf/bpf_helpers.h>       /* most used helpers: SEC, __always_inline, etc */
 
+#define HARPOON_TASK_COMM_LEN 16
+#define HARPOON_TS_COMPAT 0x0002
+
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, __u32);
-    __type(value, char[25]);
+    __type(value, char[HARPOON_TASK_COMM_LEN]);
 } config_map SEC(".maps");
 
 struct {
@@ -20,8 +23,8 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 1);
-    __type(key, u32);
+    __uint(max_entries, 10240);
+    __type(key, u64);
     __type(value, struct tracing);
 } tracing_status SEC(".maps");
 
@@ -31,7 +34,7 @@ struct syscall_data {
 };
 
 struct tracing {
-	u32 status;
+	u32 depth;
 };
 
 // implement strncmp function
@@ -54,23 +57,29 @@ __bpf_strncmp(const void *x, const void *y, __u64 len) {
 // execution
 SEC("uprobe/enter_function")
 int enter_function(struct pt_regs *ctx) {
-	struct tracing tc = {};
-	__u32 key_map_trace = 0;
-	tc.status = 0;
-	bpf_map_update_elem(&tracing_status, &key_map_trace, &tc, 0);
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct tracing *existing = bpf_map_lookup_elem(&tracing_status, &pid_tgid);
+	struct tracing tc = { .depth = existing ? existing->depth + 1 : 1 };
+	bpf_map_update_elem(&tracing_status, &pid_tgid, &tc, BPF_ANY);
 	bpf_printk("enter function");
 	return 0;
 }
 
-// exit_function submit the value 1 to advice 
-// the frontend app that the function finished its
-// execution
+// exit_function decrements the per-thread nesting depth and deletes the map
+// entry once the traced function returns to its outermost caller.
 SEC("uprobe/exit_function")
 int exit_function(struct pt_regs *ctx) {
-	struct tracing tc = {};
-	__u32 key_map_trace = 0;
-	tc.status = 1;
-	bpf_map_update_elem(&tracing_status, &key_map_trace, &tc, 0);
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct tracing *existing = bpf_map_lookup_elem(&tracing_status, &pid_tgid);
+	if (!existing) {
+		return 0;
+	}
+	if (existing->depth <= 1) {
+		bpf_map_delete_elem(&tracing_status, &pid_tgid);
+	} else {
+		struct tracing tc = { .depth = existing->depth - 1 };
+		bpf_map_update_elem(&tracing_status, &pid_tgid, &tc, BPF_ANY);
+	}
 	bpf_printk("exit function");
 	return 0;
 }
@@ -82,17 +91,12 @@ SEC("tracepoint/raw_syscalls/sys_enter")
 int trace_syscall(struct trace_event_raw_sys_enter* args) {
 	struct syscall_data data = {};
 	struct tracing *tc;
-	char comm[25];
+	char comm[HARPOON_TASK_COMM_LEN];
 	__u32 key_map_config = 0;
-	__u32 key_map_trace = 0;
+	u64 pid_tgid = bpf_get_current_pid_tgid();
 
-	tc = bpf_map_lookup_elem(&tracing_status, &key_map_trace);
-	if (!tc) {
-		//bpf_printk("error getting tracing status");
-		return 1;
-	}
-	if (tc->status != 0) {
-		//bpf_printk("tracing is not active, status=%d", tc->status);
+	tc = bpf_map_lookup_elem(&tracing_status, &pid_tgid);
+	if (!tc || tc->depth == 0) {
 		return 1;
 	}
 
@@ -106,10 +110,15 @@ int trace_syscall(struct trace_event_raw_sys_enter* args) {
 
 	// skip if the command is not the one we want to trace
 	if (__bpf_strncmp(comm, input_command, sizeof(comm)) != 0) {
-		// This is for debugging purposes, check output with:
-		// `sudo cat /sys/kernel/debug/tracing/trace_pipe`
-		//bpf_printk("command doesn't match: %s / input command: %s\n", comm, input_command);
 		return 1;
+	}
+
+	// Ignore 32-bit compat syscalls so they cannot collide with x86_64 numbers.
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	u32 ti_status = 0;
+	bpf_probe_read_kernel(&ti_status, sizeof(ti_status), &task->thread_info.status);
+	if (ti_status & HARPOON_TS_COMPAT) {
+		return 0;
 	}
 
 	int id = (int)args->id;
